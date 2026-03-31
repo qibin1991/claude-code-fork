@@ -5,6 +5,26 @@
 
 ---
 
+## Run from source
+
+Requires **Node.js ≥ 18**.
+
+```bash
+npm install
+npm run build
+npm start
+```
+
+| Step | What it does |
+|------|----------------|
+| `npm install` | Install dependencies from `package.json`. |
+| `npm run build` | Runs `prepare-src`, `fix-sources`, and `scripts/build.mjs` (esbuild) to produce `dist/cli.js`. |
+| `npm start` | Runs `node dist/cli.js` — the interactive CLI. **Build first** if `dist/` is missing or after source changes. |
+
+Equivalent one-liner after install: `npm run build && npm start`.
+
+---
+
 ## Missing Modules Notice (108 modules)
 
 > **This source is incomplete.** 108 modules referenced by `feature()`-gated branches are **not included** in the npm package.
@@ -848,9 +868,11 @@ This source code demonstrates 12 layered mechanisms that a production AI agent h
 
 ## Build Notes
 
-This source is **not directly compilable** from this repo alone:
+To build and run locally, use **[Run from source](#run-from-source)** (`npm install` → `npm run build` → `npm start`).
 
-- Missing `tsconfig.json`, build scripts, and Bun bundler config
+The extracted upstream layout **on its own** is not a turnkey compile without this repo’s scripts:
+
+- No standalone `tsconfig`/bundler at the tarball root without the added build pipeline
 - `feature()` calls are Bun compile-time intrinsics — resolved during bundling
 - `MACRO.VERSION` is injected at build time
 - `process.env.USER_TYPE === 'ant'` sections are Anthropic-internal
