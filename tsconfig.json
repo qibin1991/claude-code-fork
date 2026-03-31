@@ -18,7 +18,13 @@
     "baseUrl": ".",
     "paths": {
       "bun:bundle": ["stubs/bun-bundle.ts"],
-      "src/*": ["src/*"]
+      "src/*": ["src/*"],
+      "@ant/claude-for-chrome-mcp": ["src/vendor-stubs/ant/claudeForChromeMcp.ts"],
+      "@ant/computer-use-mcp": ["src/vendor-stubs/ant/computerUseMcp.ts"],
+      "@ant/computer-use-mcp/types": ["src/vendor-stubs/ant/computerUseMcpTypes.ts"],
+      "@ant/computer-use-mcp/sentinelApps": ["src/vendor-stubs/ant/computerUseMcpSentinelApps.ts"],
+      "@ant/computer-use-swift": ["src/vendor-stubs/ant/computerUseSwiftTypes.ts"],
+      "@ant/computer-use-input": ["src/vendor-stubs/ant/computerUseInput.ts"]
     },
     "types": ["node"],
     "lib": ["ES2022", "DOM"],
@@ -27,6 +33,7 @@
   },
   "include": [
     "src/**/*",
+    "src/vendor-stubs/**/*",
     "stubs/**/*"
   ],
   "exclude": [

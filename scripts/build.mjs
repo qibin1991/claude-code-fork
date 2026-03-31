@@ -19,7 +19,7 @@
  */
 
 import { readdir, readFile, writeFile, mkdir, cp, rm, stat } from 'node:fs/promises'
-import { join, dirname } from 'node:path'
+import { join, dirname, resolve, relative, isAbsolute } from 'node:path'
 import { execSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -120,12 +120,44 @@ console.log(`✅ Phase 2: Transformed ${transformCount} files`)
 // PHASE 3: Create entry wrapper
 // ══════════════════════════════════════════════════════════════════════════════
 
-await writeFile(ENTRY, `#!/usr/bin/env node
-// Claude Code v${VERSION} — built from source
+await writeFile(ENTRY, `// Claude Code v${VERSION} — built from source
 // Copyright (c) Anthropic PBC. All rights reserved.
 import './src/entrypoints/cli.tsx'
 `, 'utf8')
-console.log('✅ Phase 3: Created entry wrapper')
+// Isolate resolution to build-src — root tsconfig.json paths would otherwise
+// resolve "src/*" to the repo's src/ instead of build-src/src/.
+await writeFile(
+  join(BUILD, 'tsconfig.json'),
+  JSON.stringify(
+    {
+      compilerOptions: {
+        module: 'ESNext',
+        moduleResolution: 'bundler',
+        jsx: 'react-jsx',
+        strict: false,
+        skipLibCheck: true,
+        target: 'ES2022',
+        baseUrl: '.',
+        paths: {
+          'src/*': ['src/*'],
+          '@ant/claude-for-chrome-mcp': ['src/vendor-stubs/ant/claudeForChromeMcp.ts'],
+          '@ant/computer-use-mcp': ['src/vendor-stubs/ant/computerUseMcp.ts'],
+          '@ant/computer-use-mcp/types': ['src/vendor-stubs/ant/computerUseMcpTypes.ts'],
+          '@ant/computer-use-mcp/sentinelApps': [
+            'src/vendor-stubs/ant/computerUseMcpSentinelApps.ts',
+          ],
+          '@ant/computer-use-swift': ['src/vendor-stubs/ant/computerUseSwiftTypes.ts'],
+          '@ant/computer-use-input': ['src/vendor-stubs/ant/computerUseInput.ts'],
+        },
+      },
+      include: ['entry.ts', 'src/**/*'],
+    },
+    null,
+    2,
+  ),
+  'utf8',
+)
+console.log('✅ Phase 3: Created entry wrapper + build-src/tsconfig.json')
 
 // ══════════════════════════════════════════════════════════════════════════════
 // PHASE 4: Iterative stub + bundle
@@ -133,12 +165,96 @@ console.log('✅ Phase 3: Created entry wrapper')
 
 await ensureEsbuild()
 
+/** @param {string} importerPath from esbuild (e.g. src/foo.ts or build-src/src/foo.ts) */
+function normalizeImporterToAbsolute(importerPath) {
+  const t = importerPath.replace(/\\/g, '/').trim()
+  if (t.startsWith('build-src/')) return join(ROOT, ...t.split('/'))
+  if (t.startsWith('src/')) return join(BUILD, ...t.split('/'))
+  return join(ROOT, ...t.split('/'))
+}
+
+/**
+ * Parse esbuild stderr: pairs of (import specifier, importer file path).
+ */
+function parseResolveErrors(output) {
+  const results = []
+  const lines = output.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/Could not resolve "([^"]+)"/)
+    if (!m) continue
+    const spec = m[1]
+    let importer = null
+    for (let j = i + 1; j < Math.min(i + 30, lines.length); j++) {
+      const line = lines[j]
+      if (!line.trim()) continue
+      const pm = line.match(/^\s+([^\s]+):\d+:\d+:/)
+      if (pm) {
+        importer = pm[1]
+        break
+      }
+    }
+    results.push({ spec, importer })
+  }
+  return results
+}
+
+function isInsideBuild(absPath) {
+  const a = resolve(absPath)
+  const b = resolve(BUILD)
+  const rel = relative(b, a)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+async function writeAutoStub(targetPath) {
+  if (await exists(targetPath)) return false
+  await mkdir(dirname(targetPath), { recursive: true })
+  const lower = targetPath.toLowerCase()
+  if (/\.(txt|md)$/.test(lower)) {
+    await writeFile(targetPath, '', 'utf8')
+  } else if (/\.json$/.test(lower)) {
+    await writeFile(targetPath, '{}', 'utf8')
+  } else {
+    await writeFile(targetPath, '// Auto-generated stub\nexport {}\n', 'utf8')
+  }
+  return true
+}
+
+/** Normalize path from esbuild "No matching export in \"...\" message */
+function normalizeErrorFilePath(p) {
+  const t = p.replace(/\\/g, '/')
+  const i = t.indexOf('build-src/')
+  if (i >= 0) return join(ROOT, t.slice(i))
+  return isAbsolute(t) ? t : join(ROOT, t)
+}
+
+/** Append named class exports so `import { Foo } from stub.js` resolves */
+async function patchMissingNamedExports(output) {
+  const re = /No matching export in "([^"]+)" for import "([^"]+)"/g
+  let m
+  let patched = 0
+  while ((m = re.exec(output)) !== null) {
+    const filePath = normalizeErrorFilePath(m[1])
+    const exportName = m[2]
+    if (!exportName || exportName === 'default') continue
+    if (!await exists(filePath)) continue
+    let content = await readFile(filePath, 'utf8')
+    if (new RegExp(`export\\s+(async\\s+)?(function|class|const)\\s+${exportName}\\b`).test(content)) {
+      continue
+    }
+    if (new RegExp(`export\\s*\\{[^}]*\\b${exportName}\\b`).test(content)) continue
+    const line = `export const ${exportName} = class ${exportName} {}\n`
+    await writeFile(filePath, content.trimEnd() + '\n' + line, 'utf8')
+    patched++
+  }
+  return patched
+}
+
 const OUT_DIR = join(ROOT, 'dist')
 await mkdir(OUT_DIR, { recursive: true })
 const OUT_FILE = join(OUT_DIR, 'cli.js')
 
 // Run up to 5 rounds of: esbuild → collect missing → create stubs → retry
-const MAX_ROUNDS = 5
+const MAX_ROUNDS = 12
 let succeeded = false
 
 for (let round = 1; round <= MAX_ROUNDS; round++) {
@@ -154,7 +270,16 @@ for (let round = 1; round <= MAX_ROUNDS; round++) {
       '--target=node18',
       '--format=esm',
       `--outfile="${OUT_FILE}"`,
+      `--tsconfig="${join(BUILD, 'tsconfig.json')}"`,
+      '--loader:.md=text',
+      '--loader:.txt=text',
       `--banner:js=$'#!/usr/bin/env node\\n// Claude Code v${VERSION} (built from source)\\n// Copyright (c) Anthropic PBC. All rights reserved.\\n'`,
+      // Without this, --packages=external leaves `import 'src/…'` in the bundle
+      // (Node treats `src` as an npm package). Map the tsconfig path alias to disk.
+      `--alias:src=${join(BUILD, 'src')}`,
+      // jsonc-parser: keep external. ESM entry uses extensionless imports (breaks in Node);
+      // bundling UMD hits esbuild's "Dynamic require" in ESM output. Runtime load via
+      // createRequire in src/utils/json.ts uses package "main" (UMD) and works.
       '--packages=external',
       '--external:bun:*',
       '--allow-overwrite',
@@ -165,14 +290,21 @@ for (let round = 1; round <= MAX_ROUNDS; round++) {
       cwd: ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: true,
-    }).stderr?.toString() || ''
+    })
     succeeded = true
     break
   } catch (e) {
-    esbuildOutput = (e.stderr?.toString() || '') + (e.stdout?.toString() || '')
+    esbuildOutput =
+      (e.stderr && (typeof e.stderr === 'string' ? e.stderr : e.stderr.toString())) +
+      (e.stdout && (typeof e.stdout === 'string' ? e.stdout : e.stdout.toString()))
   }
 
-  // Parse missing modules
+  const exportPatchCount = await patchMissingNamedExports(esbuildOutput)
+  if (exportPatchCount > 0) {
+    console.log(`   Patched ${exportPatchCount} stub named export(s)`)
+  }
+
+  const resolvePairs = parseResolveErrors(esbuildOutput)
   const missingRe = /Could not resolve "([^"]+)"/g
   const missing = new Set()
   let m
@@ -184,47 +316,44 @@ for (let round = 1; round <= MAX_ROUNDS; round++) {
   }
 
   if (missing.size === 0) {
-    // No more missing modules but still errors — check what
-    const errLines = esbuildOutput.split('\n').filter(l => l.includes('ERROR')).slice(0, 5)
+    if (exportPatchCount > 0) {
+      console.log('   Retrying bundle after named-export patches...')
+      continue
+    }
+    const errLines = esbuildOutput.split('\n').filter(l => l.includes('ERROR')).slice(0, 8)
     console.log('❌ Unrecoverable errors:')
     errLines.forEach(l => console.log('   ' + l))
     break
   }
 
-  console.log(`   Found ${missing.size} missing modules, creating stubs...`)
+  console.log(`   Found ${missing.size} unresolved specifiers, creating stubs...`)
 
-  // Create stubs
   let stubCount = 0
-  for (const mod of missing) {
-    // Resolve relative path from the file that imports it — but since we
-    // don't have that info easily, create stubs at multiple likely locations
-    const cleanMod = mod.replace(/^\.\//, '')
+  const seen = new Set()
 
-    // Text assets → empty file
-    if (/\.(txt|md|json)$/.test(cleanMod)) {
-      const p = join(BUILD, 'src', cleanMod)
-      await mkdir(dirname(p), { recursive: true }).catch(() => {})
-      if (!await exists(p)) {
-        await writeFile(p, cleanMod.endsWith('.json') ? '{}' : '', 'utf8')
-        stubCount++
-      }
+  for (const { spec, importer } of resolvePairs) {
+    if (!spec || spec.startsWith('node:') || spec.startsWith('bun:')) continue
+    let targetAbs = null
+    if (isAbsolute(spec) && !spec.startsWith('//')) {
+      targetAbs = spec
+    } else if (spec.startsWith('.') && importer) {
+      const impAbs = normalizeImporterToAbsolute(importer)
+      targetAbs = resolve(dirname(impAbs), spec)
+    } else if (spec.startsWith('/') && importer) {
+      const impAbs = normalizeImporterToAbsolute(importer)
+      targetAbs = resolve(dirname(impAbs), spec)
+    } else if (!spec.startsWith('.') && (spec.includes('/') || /\.[a-z]+$/i.test(spec))) {
+      targetAbs = join(BUILD, 'src', spec)
+    } else {
       continue
     }
-
-    // JS/TS modules → export empty
-    if (/\.[tj]sx?$/.test(cleanMod)) {
-      for (const base of [join(BUILD, 'src'), join(BUILD, 'src', 'src')]) {
-        const p = join(base, cleanMod)
-        await mkdir(dirname(p), { recursive: true }).catch(() => {})
-        if (!await exists(p)) {
-          const name = cleanMod.split('/').pop().replace(/\.[tj]sx?$/, '')
-          const safeName = name.replace(/[^a-zA-Z0-9_$]/g, '_') || 'stub'
-          await writeFile(p, `// Auto-generated stub\nexport default function ${safeName}() {}\nexport const ${safeName} = () => {}\n`, 'utf8')
-          stubCount++
-        }
-      }
-    }
+    if (!isInsideBuild(targetAbs)) continue
+    const key = resolve(targetAbs)
+    if (seen.has(key)) continue
+    seen.add(key)
+    if (await writeAutoStub(targetAbs)) stubCount++
   }
+
   console.log(`   Created ${stubCount} stubs`)
 }
 

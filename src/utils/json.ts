@@ -1,13 +1,14 @@
 import { open, readFile, stat } from 'fs/promises'
-import {
-  applyEdits,
-  modify,
-  parse as parseJsonc,
-} from 'jsonc-parser/lib/esm/main.js'
+import { createRequire } from 'node:module'
 import { stripBOM } from './jsonRead.js'
 import { logError } from './log.js'
 import { memoizeWithLRU } from './memoize.js'
 import { jsonStringify } from './slowOperations.js'
+
+/** CJS main (UMD); avoids broken ESM subpath + esbuild dynamic-require on bundled UMD. */
+const requireJsonc = createRequire(import.meta.url)
+const { applyEdits, modify, parse: parseJsonc } =
+  requireJsonc('jsonc-parser') as typeof import('jsonc-parser')
 
 type CachedParse = { ok: true; value: unknown } | { ok: false }
 
